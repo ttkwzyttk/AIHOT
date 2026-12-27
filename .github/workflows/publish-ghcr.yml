@@ -1,0 +1,59 @@
+name: Publish AIHOT to GHCR
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-aihot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'ttkwzyttk/AIHOT'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/ttkwzyttk/aihot:${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the shared API, worker and setup image
+        run: |
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --tag "$IMAGE" .
+
+      - name: Check packaged entry points without starting services
+        run: |
+          docker run --rm --network none "$IMAGE" sh -ec '
+            test -r apps/web/build/server/index.js
+            test -w /data
+            for file in apps/api/src/main.ts apps/worker/src/main.ts scripts/migrate.ts scripts/seed.ts; do
+              node --check "$file"
+            done
+            test ! -e .env
+            test ! -e .git
+          '
+
+      - name: Publish versioned image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "::error::Image already exists: $IMAGE"
+            exit 1
+          fi
+          docker push "$IMAGE"
+          docker pull "$IMAGE"
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")" = "$GITHUB_SHA"

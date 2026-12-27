@@ -1,5 +1,11 @@
 # 部署
 
+## 发布 AIHOT 镜像到 GHCR
+
+本 fork 的 `develop` 分支维护发布工作流。确认目标提交已通过检查后，在该提交创建并推送形如 `v0.1.0` 的新标签。GitHub Actions 用根目录 Dockerfile 构建 Linux amd64 镜像，检查入口文件并发布到 `ghcr.io/ttkwzyttk/aihot:<标签>`。发布需要启用 Actions 并允许工作流写入 Packages。更新时使用新版本号。
+
+API、Worker 和 Setup 共用同一镜像，PostgreSQL 单独运行。部署时通过 Compose 注入密钥。私有包需要先在部署机登录 GHCR。只有镜像可拉取后才更新 server-config 的 `AIHOT_IMAGE`。
+
 ## 用 Docker（推荐）
 
 需要一台装了 Docker（带 Compose）的机器。云服务器建议至少 2 核、4 GB 内存，构建镜像时要用到。
