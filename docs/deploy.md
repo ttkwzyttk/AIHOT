@@ -2,7 +2,7 @@
 
 ## 发布 AIHOT 镜像到 GHCR
 
-本 fork 的 `develop` 分支维护发布工作流。确认目标提交已通过检查后，在该提交创建并推送形如 `v0.1.0` 的新标签。GitHub Actions 用根目录 Dockerfile 构建 Linux amd64 镜像，检查入口文件并发布到 `ghcr.io/ttkwzyttk/aihot:<标签>`。发布需要启用 Actions 并允许工作流写入 Packages。更新时使用新版本号。若已有标签没有触发运行，在 Actions 的 Publish AIHOT to GHCR 页面选择 Run workflow，分支选 develop，version 填已有标签。手动发布会检出该标签对应的源码。
+本 fork 的 `develop` 分支维护发布工作流。确认目标提交已通过检查后，在该提交创建并推送形如 `v0.1.2` 的新标签。GitHub Actions 在原生 Linux AMD64 和 ARM64 运行器上分别用根目录 Dockerfile 构建镜像。每个平台按摘要拉回镜像，检查入口和 sharp，再用临时 PostgreSQL 启动服务并运行冒烟测试。两边通过后才将两个摘要合并发布为 `ghcr.io/ttkwzyttk/aihot:<标签>`。可用 `docker buildx imagetools inspect ghcr.io/ttkwzyttk/aihot:v0.1.2` 检查平台清单。发布需要启用 Actions 并允许工作流写入 Packages。更新时使用新版本号。若已有标签没有触发运行，在 Actions 的 Publish AIHOT to GHCR 页面选择 Run workflow，分支选 develop，version 填已有标签。手动发布会检出该标签对应的源码。
 
 API、Worker 和 Setup 共用同一镜像，PostgreSQL 单独运行。部署时通过 Compose 注入密钥。私有包需要先在部署机登录 GHCR。只有镜像可拉取后才更新 server-config 的 `AIHOT_IMAGE`。
 

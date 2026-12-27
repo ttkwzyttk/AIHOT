@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Existing release tag (e.g. v0.1.0)
+        description: Existing release tag (e.g. v0.1.2)
         required: true
         type: string
 
@@ -18,37 +18,68 @@ concurrency:
   group: publish-aihot-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  IMAGE: ghcr.io/ttkwzyttk/aihot
+  VERSION: ${{ inputs.version || github.ref_name }}
+
 jobs:
-  publish:
+  build:
     if: github.repository == 'ttkwzyttk/AIHOT'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    outputs:
+      amd64: ${{ steps.build.outputs.amd64 }}
+      arm64: ${{ steps.build.outputs.arm64 }}
     env:
-      VERSION: ${{ inputs.version || github.ref_name }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - name: Validate release tag
         run: |
           [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          echo "IMAGE=ghcr.io/ttkwzyttk/aihot:$VERSION" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.version) || github.sha }}
           persist-credentials: false
 
-      - name: Build the shared API, worker and setup image
-        run: |
-          REVISION=$(git rev-parse HEAD)
-          echo "REVISION=$REVISION" >> "$GITHUB_ENV"
-          docker build --pull --platform linux/amd64 \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$REVISION" \
-            --label "org.opencontainers.image.version=$VERSION" \
-            --tag "$IMAGE" .
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
 
-      - name: Check packaged entry points without starting services
+      # Native builds keep sharp, libvips and the web build tools on the target architecture.
+      - name: Build and push by digest without assigning a release tag
+        id: build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker run --rm --network none "$IMAGE" sh -ec '
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker buildx create --driver docker-container --use
+          docker buildx build --pull --platform "linux/$ARCH" --provenance=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --metadata-file "$RUNNER_TEMP/image.json" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          docker pull "$IMAGE@$digest"
+          docker tag "$IMAGE@$digest" aihot-app:latest
+          test "$(docker inspect --format '{{.Architecture}}' aihot-app)" = "$ARCH"
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' aihot-app)" = "$(git rev-parse HEAD)"
+          echo "$ARCH=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Check packaged entry points and native dependencies
+        run: |
+          docker run --rm --network none aihot-app sh -ec '
             test -r apps/web/build/server/index.js
             test -w /data
             for file in apps/api/src/main.ts apps/worker/src/main.ts scripts/migrate.ts scripts/seed.ts; do
@@ -56,18 +87,48 @@ jobs:
             done
             test ! -e .env
             test ! -e .git
+            cd packages/backend
+            node -p "require(\"sharp\").versions.vips"
           '
 
-      - name: Publish versioned image
+      - name: Smoke test the packaged services on a fresh database
+        run: |
+          node scripts/init-env.ts --llm-key ci-not-a-real-key
+          sed -i 's/^COLLECT_ENABLED=.*/COLLECT_ENABLED=false/; s/^MODEL_CALLS_ENABLED=.*/MODEL_CALLS_ENABLED=false/' .env
+          echo "MCP_ALLOWED_HOSTS=api" >> .env
+          docker compose pull db
+          docker compose up -d --no-build --pull never
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:3000/api/health
+          docker compose exec -T api node scripts/smoke.ts --base http://api:3000
+          docker compose ps --status running --services | grep -Fx worker
+      - name: Show test logs
+        if: failure() && steps.build.outcome == 'success'
+        run: docker compose logs --tail 60
+      - name: Remove disposable test stack
+        if: always() && steps.build.outcome == 'success'
+        run: docker compose down -v
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Publish and verify the two tested manifests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AMD64: ${{ needs.build.outputs.amd64 }}
+          ARM64: ${{ needs.build.outputs.arm64 }}
         run: |
+          set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
-            echo "::error::Image already exists: $IMAGE"
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>lookup.log; then
+            echo "::error::Image already exists: $IMAGE:$VERSION"
             exit 1
           fi
-          docker push "$IMAGE"
-          docker pull "$IMAGE"
-          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")" = "$REVISION"
+          grep -Eiq 'not found|manifest unknown|manifest_unknown' lookup.log || { cat lookup.log; exit 1; }
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@${AMD64:?}" "$IMAGE@${ARM64:?}"
+          docker buildx imagetools inspect "$IMAGE:$VERSION" --raw |
+            jq -e --arg amd "$AMD64" --arg arm "$ARM64" '
+              [.manifests[] | select(.platform.os == "linux") | {key: .platform.architecture, value: .digest}]
+              | from_entries == {amd64: $amd, arm64: $arm}'
